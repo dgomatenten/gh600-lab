@@ -1,0 +1,88 @@
+# Lab 19 — Chain agents with workflow_run (GH-600 Domain 5: Q2, Q8, Q17).
+# A "security validation agent" that starts only after the CI workflow
+# finishes, and validates evidence from THAT exact run and commit.
+# Note: workflow_run only fires when this file is on the default branch.
+name: Security validate
+
+on:
+  workflow_run:
+    workflows: ["CI"]        # the upstream workflow's name: line
+    types: [completed]       # after it finishes, not when it is requested
+
+# workflow_run runs with the base repository's token, even for fork PRs.
+# Keep it minimal and never check out or run code from the upstream PR.
+permissions:
+  contents: read
+  actions: read              # needed to download an artifact from another run
+
+jobs:
+  validate:
+    name: Validate CI evidence
+    # Act only on a successful upstream run (it fires on failure too).
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Identify the run and commit being validated
+        # Untrusted values (branch names) go through env, never inline.
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          UPSTREAM_EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          echo "Upstream run: $RUN_ID ($UPSTREAM_EVENT)"
+          echo "Branch:       $HEAD_BRANCH"
+          echo "Head SHA:     $HEAD_SHA"
+
+      # Download from the triggering run by ID, never "the newest artifact
+      # with this name" (that could belong to another run or PR).
+      - name: Download the test report from that run
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-test-reports
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: reports
+
+      - name: Check the evidence (treated as data, not code)
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          python3 - <<'PY'
+          import glob, os, sys, xml.etree.ElementTree as ET
+          files = glob.glob("reports/**/*.xml", recursive=True)
+          tests = failures = errors = 0
+          for f in files:
+              root = ET.parse(f).getroot()
+              for s in ([root] if root.tag == "testsuite" else root.iter("testsuite")):
+                  tests += int(s.get("tests", 0))
+                  failures += int(s.get("failures", 0))
+                  errors += int(s.get("errors", 0))
+          ok = tests > 0 and failures == 0 and errors == 0
+          lines = [
+              "## Security validate (Lab 19)",
+              f"- Upstream run: `{os.environ['RUN_ID']}`",
+              f"- Commit: `{os.environ['HEAD_SHA']}`",
+              f"- Report files: {len(files)}, tests: {tests}, failures: {failures}, errors: {errors}",
+              f"- Result: {'PASS' if ok else 'FAIL'}",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          if not ok:
+              print("::error title=Security validate::Evidence missing or failing for this commit")
+              sys.exit(1)
+          PY
+
+  upstream-not-green:
+    name: Upstream did not succeed
+    if: github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Record and stop
+        env:
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: echo "::notice title=Security validate::CI concluded '$CONCLUSION'; nothing was validated or published."

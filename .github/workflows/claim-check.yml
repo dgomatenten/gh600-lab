@@ -1,0 +1,40 @@
+# Lab 22 — Claim check against duplicated effort (GH-600 Domain 5: Q16).
+# A PR claims work by putting "alert:<id>" in its title, for example
+#   "Fix XSS in search (alert:42)".
+# If another OPEN pull request already claims the same ID, this fails.
+name: Claim check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  pull-requests: read        # list open PRs; nothing is written
+
+jobs:
+  claim:
+    name: Claim check
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Look for another PR claiming the same alert
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(printf '%s' "$PR_TITLE" | grep -oiE 'alert:[0-9]+' | head -1 | cut -d: -f2 || true)
+          if [ -z "$id" ]; then
+            echo "No alert:<id> in the title; nothing to claim."
+            exit 0
+          fi
+          echo "This PR claims alert $id"
+          others=$(gh pr list --state open --limit 100 --json number,title \
+            --jq ".[] | select(.number != ${PR_NUMBER}) | select(.title | test(\"(?i)alert:${id}([^0-9]|$)\")) | \"#\(.number) \(.title)\"")
+          if [ -n "$others" ]; then
+            echo "::error title=Claim check::Alert $id is already claimed by: $others"
+            echo "Close this PR or coordinate with the owner of the existing one."
+            exit 1
+          fi
+          echo "Alert $id is not claimed by any other open PR."
