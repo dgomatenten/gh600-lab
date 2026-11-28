@@ -1,0 +1,104 @@
+# Lab 20 — Fan-out / fan-in (GH-600 Domain 5: Q15).
+# Two "agents" run in parallel; a merger combines their outputs.
+# Rule: never publish a partial plan. If one input fails, the merger is
+# skipped and the failed dependency is reported as the outcome.
+name: Plan fan-out
+
+on:
+  workflow_dispatch:
+    inputs:
+      fail_spec:
+        description: "Make the spec analyzer fail (to see fan-in behaviour)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  spec:
+    name: Spec analyzer
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Analyze the specification
+        env:
+          FAIL_SPEC: ${{ inputs.fail_spec }}
+        run: |
+          if [ "$FAIL_SPEC" = "true" ]; then
+            echo "::error title=Spec analyzer::Simulated failure"
+            exit 1
+          fi
+          mkdir -p out
+          printf '## Specification\n- Add a /api/questions/random endpoint\n' > out/spec.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spec-result
+          path: out/spec.md
+          retention-days: 7
+
+  risk:
+    name: Risk reviewer
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Review the risk
+        run: |
+          mkdir -p out
+          printf '## Risk\n- Low: read-only endpoint, no schema change\n' > out/risk.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: risk-result
+          path: out/risk.md
+          retention-days: 7
+
+  merge:
+    name: Plan merger
+    # Default behaviour: skipped if either needed job failed.
+    # Do NOT add "if: always()" here: that would publish a partial plan.
+    needs: [spec, risk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-result"
+          merge-multiple: true
+          path: in
+      - name: Merge into one plan
+        run: |
+          { echo "# Plan for ${GITHUB_SHA}"; cat in/spec.md in/risk.md; } > plan.md
+          cat plan.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          path: plan.md
+          retention-days: 7
+
+  outcome:
+    name: Coordination outcome
+    # Runs every time, but only REPORTS: it never publishes anything.
+    if: always()
+    needs: [spec, risk, merge]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Report what each agent did
+        env:
+          SPEC: ${{ needs.spec.result }}
+          RISK: ${{ needs.risk.result }}
+          MERGE: ${{ needs.merge.result }}
+        run: |
+          {
+            echo "## Coordination outcome (Lab 20)"
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            echo "| Spec analyzer | $SPEC |"
+            echo "| Risk reviewer | $RISK |"
+            echo "| Plan merger | $MERGE |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$MERGE" != "success" ]; then
+            echo "::error title=Coordination outcome::No plan published. Failed dependency: spec=$SPEC, risk=$RISK. Retry within limits or escalate."
+            exit 1
+          fi
+          echo "Plan published from both inputs."
